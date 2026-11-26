@@ -115,6 +115,10 @@ that backend using `Retry-After`, or exponential waits of 5, 10, 20, 40 and 80
 seconds when the header is absent or invalid. Cooldowns also apply to subsequent
 images if retries are exhausted. Warnings include the image and backend.
 
+Tag listings can contain up to 250,000 tags per image. If a listing exceeds that
+limit or repeats a page, the updater skips that image, records a failed cycle,
+and continues checking the other images.
+
 ## Update Strategies
 
 The service supports two update strategies, defaulting to `LatestPatchOfPreviousMinor`.
@@ -230,11 +234,12 @@ localhost:5000/myapp:latest
 127.0.0.1:8080/service:dev
 ```
 
-Compose files are parsed as YAML. When an image changes, the entire document is
-serialized back to YAML: comments, quoting, and whitespace are not preserved,
-and aliases and merges are expanded. Other YAML values are retained. Build-only
-services, empty images, and digest-pinned images are skipped. Files with no image
-updates are left untouched, and dry runs never write files.
+The updater edits image tags in the original YAML, preserving comments, quoting,
+whitespace, anchors, and merges. A shared image definition is updated once when
+the change affects only the requested service images. If an edit would also
+change another setting, the updater reports an error for the affected services.
+Build-only services, empty images, and digest-pinned images are skipped. Files
+with no image updates are left untouched, and dry runs never write files.
 
 If a file changes during registry lookups, the updater leaves it untouched and
 reports a conflict; the next run reads the latest contents.
@@ -246,18 +251,16 @@ The service provides comprehensive monitoring capabilities:
 ### Health Endpoints
 - **`GET /health`** (also `/`): Service availability, HTTP 200 with
   `{"status":"healthy"}` while the service is responding, including during
-  registry lookups and after a failed update. Use this for Docker health checks
-  and endpoint availability probes.
+  registry lookups and after a failed update. Use this for availability probes.
 - **`GET /updates`**: The last completed update result, independently of
   availability. Returns `{"last_update_success":true,"update_in_progress":false}`
   after success, and HTTP 503 with `last_update_success: false` after any failed
   or partially failed cycle. A new cycle preserves the previous result until it
   finishes. Before the first completion, the result is `null` and HTTP 200.
-  Alert on HTTP 503 here as an update failure; logs identify the affected images.
+  Docker health checks use this endpoint. Logs identify the affected images.
 
-A registry outage can exhaust retries without stopping the scheduler. Keeping
-the job result separate prevents a transient registry failure from making the
-container appear unavailable until the next daily run.
+The scheduler keeps running after a failed cycle. Docker reports the container
+as unhealthy until a successful cycle clears the failure.
 
 ### Logging
 ```bash

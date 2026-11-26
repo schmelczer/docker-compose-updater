@@ -1,6 +1,6 @@
 use crate::config::{Config, RegistryConfig, DEFAULT_AUTH_USERNAME};
 use crate::version::VersionInfo;
-use anyhow::{anyhow, Result};
+use anyhow::{anyhow, ensure, Result};
 use reqwest::{header::HeaderMap, Client as HttpClient, StatusCode};
 use std::collections::{HashMap, HashSet};
 use std::sync::{LazyLock, Mutex};
@@ -12,13 +12,10 @@ use tracing::{debug, warn};
 // cap `n` at 1000; a larger value is clamped, so 1000 minimises the number of
 // requests (and thus 429s).
 const OCI_PAGE_SIZE: usize = 1000;
-// Upper bound on tags fetched per image, as a runaway guard only. Tag listings are
-// NOT ordered by version (Docker Hub's registry API is lexical, ghcr.io/lscr.io are
-// chronological), so we must scan the whole list to reliably find the highest
-// version rather than truncate and risk missing it. Real repos (e.g.
-// jellyfin/jellyfin at ~13.6k tags) finish far below this; hitting it means the
-// result may be incomplete and is logged loudly.
-const MAX_TAGS_SCANNED: usize = 50_000;
+// Bound work per image while leaving room for repositories with many build and
+// architecture tags. Registry order does not guarantee version order, so a
+// listing that exceeds this budget cannot be used to choose an update.
+const MAX_TAGS_SCANNED: usize = 250_000;
 const MAX_RETRY_ATTEMPTS: u32 = 5;
 const MAX_AUTH_ATTEMPTS: u32 = 2;
 const INITIAL_RETRY_DELAY_SECS: u64 = 1;
@@ -303,12 +300,12 @@ impl Client {
         Ok((versions, raw_last_tag, raw_count))
     }
 
-    /// Lists every tag of an image via the registry v2 API, including Docker Hub:
+    /// Lists the tags of an image via the registry v2 API, including Docker Hub:
     /// its hub.docker.com JSON API refuses anonymous requests past a 10,000-tag
     /// offset ("pagination offset too large for anonymous requests"), which large
     /// repos such as jellyfin/jellyfin (~13.6k tags) exceed. The v2 endpoint
     /// paginates by cursor instead of offset, so it has no such ceiling, and its
-    /// 1000-tag pages need ~10x fewer requests.
+    /// 1000-tag pages need ~10x fewer requests. An incomplete scan is an error.
     pub async fn get_available_versions(&self, image_ref: &ImageRef) -> Result<Vec<VersionInfo>> {
         let registry_config = self.get_registry_config(&image_ref.registry)?;
         let repo_path = self.build_repository_path(image_ref);
@@ -320,6 +317,7 @@ impl Client {
         let mut bearer_token: Option<String> = None;
         let mut auth_attempts: u32 = 0;
         let mut tags_scanned: usize = 0;
+        let mut scanned_pages = HashSet::new();
 
         loop {
             let url = if let Some(next) = next_url.take() {
@@ -336,6 +334,10 @@ impl Client {
                 )
             };
 
+            ensure!(
+                !scanned_pages.contains(&url),
+                "Registry tag pagination repeated a page for {image_ref}"
+            );
             debug!("Registry API URL: {}", url);
 
             let mut request = self.http_client.get(&url);
@@ -373,6 +375,7 @@ impl Client {
                         .await?,
                 );
                 auth_attempts += 1;
+                next_url = Some(url);
                 continue;
             } else if fetched.status.is_success() {
                 let link_next = fetched
@@ -398,38 +401,29 @@ impl Client {
             };
 
             tags_scanned += raw_count;
+            // A listing may end exactly at the budget. Read any continuation
+            // to distinguish an empty final page from additional tags.
+            ensure!(
+                tags_scanned <= MAX_TAGS_SCANNED,
+                "Exceeded the {MAX_TAGS_SCANNED}-tag scan limit for {image_ref}; tag listing is incomplete"
+            );
             results.extend(new_tags);
-
-            if tags_scanned >= MAX_TAGS_SCANNED {
-                warn!(
-                    "Reached the {}-tag scan limit for {} before exhausting the registry; \
-                     the newest version may have been missed",
-                    MAX_TAGS_SCANNED, image_ref
-                );
-                break;
-            }
 
             // Prefer the registry's continuation URL: its cursor may be opaque
             // (ECR), rather than a tag. Once Link pagination ends, do not invent
             // another cursor. Legacy registries without Link headers need a
             // last-tag cursor only when the requested page was full.
             if let Some(next) = link_next {
-                let resolved = reqwest::Url::parse(&url)?.join(&next)?.to_string();
-                if resolved == url {
-                    break;
-                }
+                next_url = Some(reqwest::Url::parse(&url)?.join(&next)?.to_string());
                 uses_link_pagination = true;
-                next_url = Some(resolved);
             } else if uses_link_pagination || raw_count < OCI_PAGE_SIZE {
                 break;
             } else if let Some(last) = raw_last_tag {
-                if last_tag.as_ref() == Some(&last) {
-                    break;
-                }
                 last_tag = Some(last);
             } else {
                 break;
             }
+            scanned_pages.insert(url);
         }
 
         Ok(results)
@@ -779,6 +773,80 @@ mod tests {
         let requests = server.await.unwrap();
         assert_eq!(requests.len(), 2);
         assert!(requests[1].contains("&last=nightly "));
+    }
+
+    #[tokio::test]
+    async fn test_tag_scan_accepts_a_complete_listing_at_the_limit() {
+        for total_tags in [MAX_TAGS_SCANNED, MAX_TAGS_SCANNED + 1] {
+            let responses = (0..total_tags)
+                .step_by(OCI_PAGE_SIZE)
+                .map(|start| {
+                    let end = (start + OCI_PAGE_SIZE).min(total_tags);
+                    let tags: Vec<_> = (start..end)
+                        .map(|index| {
+                            if index == total_tags - 1 {
+                                "2.0.0".to_string()
+                            } else {
+                                format!("nightly-{index}")
+                            }
+                        })
+                        .collect();
+                    let link = if end < total_tags {
+                        format!("Link: <?n={OCI_PAGE_SIZE}&last={end}>; rel=next\r\n")
+                    } else {
+                        String::new()
+                    };
+                    response(
+                        "200 OK",
+                        &link,
+                        &serde_json::json!({"tags": tags}).to_string(),
+                    )
+                })
+                .collect();
+            let (url, server) = mock_registry(responses).await;
+            let client = client_for_mock(&url, 0);
+            let image = ImageRef::parse("test.registry/org/app:1.0.0").unwrap();
+            let result = client.get_available_versions(&image).await;
+
+            if total_tags == MAX_TAGS_SCANNED {
+                let versions = result.unwrap();
+                assert_eq!(versions.len(), 1);
+                assert_eq!(versions[0].original, "2.0.0");
+            } else {
+                let error = result.unwrap_err().to_string();
+                assert!(error.contains("tag scan limit"), "{error}");
+                assert!(error.contains(&image.to_string()), "{error}");
+            }
+            assert_eq!(
+                server.await.unwrap().len(),
+                total_tags.div_ceil(OCI_PAGE_SIZE)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_tag_scan_errors_when_pagination_repeats_a_page() {
+        let (url, server) = mock_registry(vec![
+            response(
+                "200 OK",
+                "Link: <?n=1000&last=1>; rel=next\r\n",
+                r#"{"tags":["1.0.0"]}"#,
+            ),
+            response(
+                "200 OK",
+                "Link: <?n=1000>; rel=next\r\n",
+                r#"{"tags":["2.0.0"]}"#,
+            ),
+        ])
+        .await;
+        let client = client_for_mock(&url, 0);
+        let image = ImageRef::parse("test.registry/org/app:1.0.0").unwrap();
+        let error = client.get_available_versions(&image).await.unwrap_err();
+        assert!(
+            error.to_string().contains("pagination repeated a page"),
+            "{error}"
+        );
+        assert_eq!(server.await.unwrap().len(), 2);
     }
 
     #[tokio::test]

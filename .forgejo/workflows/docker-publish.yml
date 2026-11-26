@@ -57,6 +57,8 @@ jobs:
           persist-credentials: false
       - name: Build and publish image
         uses: https://git.schmelczer.dev/andras/ci-actions/docker-publish@10ab5db88c5f6fc1d2a368ce0ea934807f7ebfca
+        env:
+          BUILDAH_FORMAT: docker # Preserve the Dockerfile HEALTHCHECK in the image config.
         with:
           context: .
           push: ${{ (github.ref == 'refs/heads/main' || github.ref_type == 'tag') }}

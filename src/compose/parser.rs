@@ -21,14 +21,8 @@ impl ComposeFile {
     }
 
     pub fn parse(content: &str) -> Result<Self> {
-        let mut document: Value = serde_yaml::from_str(content).context("Invalid Compose YAML")?;
-        ensure!(
-            document.is_mapping() || document.is_null(),
-            "Compose file must be a mapping"
-        );
-        resolve_merges(&mut document).context("Invalid Compose YAML merge")?;
         Ok(Self {
-            document,
+            document: parse_document(content)?,
             original_content: content.to_owned(),
         })
     }
@@ -79,6 +73,16 @@ impl ComposeFile {
         *value = Value::String(image.to_owned());
         Ok(())
     }
+}
+
+pub(super) fn parse_document(content: &str) -> Result<Value> {
+    let mut document: Value = serde_yaml::from_str(content).context("Invalid Compose YAML")?;
+    ensure!(
+        document.is_mapping() || document.is_null(),
+        "Compose file must be a mapping"
+    );
+    resolve_merges(&mut document).context("Invalid Compose YAML merge")?;
+    Ok(document)
 }
 
 fn resolve_merges(value: &mut Value) -> Result<(), serde_yaml::Error> {

@@ -4,6 +4,7 @@ use crate::registry::{Client as RegistryClient, ImageRef};
 use crate::strategy::select_target_version;
 use crate::version::VersionInfo;
 use anyhow::{ensure, Context, Result};
+use std::collections::BTreeMap;
 use std::fs;
 use tracing::{debug, info, warn};
 
@@ -83,8 +84,8 @@ impl ComposeUpdater {
     async fn update_compose_file(&self, file_path: &str) -> Result<(bool, Vec<String>)> {
         info!("Processing compose file: {}", file_path);
 
-        let mut compose_file = ComposeFile::read(file_path)?;
-        let mut updated = false;
+        let compose_file = ComposeFile::read(file_path)?;
+        let mut tags = BTreeMap::new();
         let mut errors = Vec::new();
 
         for service in compose_file.images()? {
@@ -94,13 +95,8 @@ impl ComposeUpdater {
             }
 
             match self.update_service_image(&service).await {
-                Ok(Some(new_image)) => {
-                    compose_file.set_image(&service.service_name, &new_image)?;
-                    updated = true;
-                    info!(
-                        "Updated {}: {} -> {}",
-                        service.service_name, service.image_ref, new_image
-                    );
+                Ok(Some(tag)) => {
+                    tags.insert(service.service_name, tag);
                 }
                 Ok(None) => {
                     debug!(
@@ -116,8 +112,29 @@ impl ComposeUpdater {
             }
         }
 
+        if tags.is_empty() {
+            return Ok((false, errors));
+        }
+
+        let (content, applied) = compose_file.replace_image_tags(&tags)?;
+        for (service, tag) in &tags {
+            if applied.contains(service.as_str()) {
+                let image = compose_file.document["services"][service]["image"]
+                    .as_str()
+                    .unwrap();
+                let (repository, _) = image.rsplit_once(':').unwrap();
+                info!("Updated {service}: {image} -> {repository}:{tag}");
+            } else {
+                let message = format!(
+                    "service {service} in {file_path}: could not safely edit the image tag in place"
+                );
+                warn!("{message}");
+                errors.push(message);
+            }
+        }
+
+        let updated = !applied.is_empty();
         if updated {
-            let content = serde_yaml::to_string(&compose_file.document)?;
             self.write_updated_content(file_path, &compose_file.original_content, content)?;
         }
 
@@ -176,7 +193,7 @@ impl ComposeUpdater {
     }
 }
 
-/// Chooses the new image string for `image_ref`, or `None` when no suitable
+/// Chooses the new tag for `image_ref`, or `None` when no suitable
 /// upgrade exists. The selected version must share the current tag's prefix and
 /// suffix and be strictly higher than the current version, which prevents both
 /// downgrades and no-op rewrites to the same version.
@@ -211,9 +228,7 @@ fn choose_new_tag(
         return None;
     }
 
-    let mut new_image_ref = image_ref.clone();
-    new_image_ref.tag = target.to_string();
-    Some(new_image_ref.to_string())
+    Some(target.to_string())
 }
 
 #[cfg(test)]
@@ -318,11 +333,16 @@ services:
         } else {
             assert!(report.errors.is_empty(), "{:?}", report.errors);
             assert_eq!(report.updated_files, vec![path.to_string_lossy()]);
-            let mut expected = ComposeFile::parse(original).unwrap().document;
-            expected["services"]["web"]["image"] = "test.registry/app:2.0.0".into();
-            let updated: serde_yaml::Value =
-                serde_yaml::from_str(&fs::read_to_string(path).unwrap()).unwrap();
-            assert_eq!(updated, expected);
+            let updated = fs::read_to_string(path).unwrap();
+            assert_eq!(
+                updated,
+                original.replacen("test.registry/app:1.0.0", "test.registry/app:2.0.0", 1)
+            );
+            let parsed = ComposeFile::parse(&updated).unwrap();
+            assert_eq!(
+                parsed.document["services"]["web"]["image"],
+                "test.registry/app:2.0.0"
+            );
         }
     }
 
@@ -339,7 +359,7 @@ services:
         let available = version_infos(&["1.25.0", "1.26.0", "1.24.0"]);
 
         let result = choose_new_tag(&image, &current, &available, &UpdateStrategy::Latest);
-        assert_eq!(result, Some("nginx:1.26.0".to_string()));
+        assert_eq!(result, Some("1.26.0".to_string()));
     }
 
     #[test]
@@ -374,6 +394,6 @@ services:
         ];
 
         let result = choose_new_tag(&image, &current, &available, &UpdateStrategy::Latest);
-        assert_eq!(result, Some("nginx:v1.26.0-alpine".to_string()));
+        assert_eq!(result, Some("v1.26.0-alpine".to_string()));
     }
 }
