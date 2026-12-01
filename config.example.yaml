@@ -4,8 +4,6 @@
 # Paths to scan for Docker Compose files
 compose_paths:
   - "/app/compose-files"
-  - "./docker-compose.yml"
-  - "./compose.yml"
 
 # Cron expression for when to run updates
 # Default: Daily at 2 AM UTC
@@ -46,6 +44,7 @@ registries:
   # "my-registry.company.com":
   #   url: "https://my-registry.company.com"
   #   auth_token: "${CUSTOM_REGISTRY_TOKEN}"
+  #   trusted_auth_origins: ["https://auth.company.com"]
 
 # Update strategy
 # Options: LatestPatchOfPreviousMinor (default), Latest

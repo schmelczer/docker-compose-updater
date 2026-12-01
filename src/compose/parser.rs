@@ -2,12 +2,19 @@ use crate::registry::ImageRef;
 use anyhow::{ensure, Context, Result};
 use serde_yaml::Value;
 use std::{fs, path::Path};
-use tracing::warn;
 
 #[derive(Debug)]
 pub struct ServiceImage {
     pub service_name: String,
     pub image_ref: ImageRef,
+    pub original: String,
+}
+
+#[derive(Default)]
+pub(super) struct ImageScan {
+    pub images: Vec<ServiceImage>,
+    pub skipped: Vec<String>,
+    pub errors: Vec<String>,
 }
 
 pub struct ComposeFile {
@@ -27,14 +34,34 @@ impl ComposeFile {
         })
     }
 
+    pub(super) fn read_candidate(path: &Path, explicit: bool) -> Result<Option<Self>> {
+        let original_content = fs::read_to_string(path)?;
+        let mut document: Value =
+            serde_yaml::from_str(&original_content).context("Invalid YAML")?;
+        // Resolve a root merge before classifying a document with inherited services.
+        if document.get("<<").is_some() || document.get("services").is_some() {
+            resolve_merges(&mut document).context("Invalid Compose YAML merge")?;
+        }
+        if document.get("services").is_none() {
+            ensure!(!explicit, "Configured Compose file has no services");
+            return Ok(None);
+        }
+        Ok(Some(Self {
+            document,
+            original_content,
+        }))
+    }
+
     pub fn images(&self) -> Result<Vec<ServiceImage>> {
-        let mut images = Vec::new();
-        let Some(services) = self
-            .document
-            .get("services")
-            .filter(|value| !value.is_null())
-        else {
-            return Ok(images);
+        let scan = self.scan_images()?;
+        ensure!(scan.errors.is_empty(), "{}", scan.errors.join(", "));
+        Ok(scan.images)
+    }
+
+    pub(super) fn scan_images(&self) -> Result<ImageScan> {
+        let mut scan = ImageScan::default();
+        let Some(services) = self.document.get("services").filter(|v| !v.is_null()) else {
+            return Ok(scan);
         };
         for (name, service) in services
             .as_mapping()
@@ -43,24 +70,45 @@ impl ComposeFile {
             let name = name
                 .as_str()
                 .context("Compose service names must be strings")?;
-            let Some(image) = service.get("image").and_then(Value::as_str) else {
+            if !service.is_mapping() {
+                scan.errors
+                    .push(format!("{name}: service must be a mapping"));
+                continue;
+            }
+            let Some(value) = service.get("image") else {
+                scan.skipped.push(format!("{name}: no image declaration"));
                 continue;
             };
-            if image.trim().is_empty() || image.contains('@') {
+            let Some(image) = value.as_str() else {
+                scan.errors.push(format!("{name}: image must be a string"));
+                continue;
+            };
+            let reason = if image.trim().is_empty() {
+                Some("empty image")
+            } else if image.contains('$') {
+                Some("interpolated image")
+            } else {
+                None
+            };
+            if let Some(reason) = reason {
+                scan.skipped.push(format!("{name}: {reason}"));
                 continue;
             }
             match ImageRef::parse(image) {
-                Ok(image_ref) => images.push(ServiceImage {
+                Ok(_) if image.contains('@') => {
+                    scan.skipped.push(format!("{name}: digest-pinned image"))
+                }
+                Ok(image_ref) => scan.images.push(ServiceImage {
                     service_name: name.to_owned(),
+                    original: image.to_owned(),
                     image_ref,
                 }),
-                Err(error) => warn!(
-                    "Skipping invalid image '{}' for service '{}': {}",
-                    image, name, error
-                ),
+                Err(error) => scan
+                    .errors
+                    .push(format!("{name}: invalid image reference ({error})")),
             }
         }
-        Ok(images)
+        Ok(scan)
     }
 
     pub fn set_image(&mut self, service_name: &str, image: &str) -> Result<()> {
@@ -121,7 +169,7 @@ services:
   empty_single: {image: '', build: .}
   whitespace: {image: '   ', build: .}
   build_only: {build: {context: ., image: nested:9.9.9}}
-  pinned: {image: 'nginx@sha256:abc123'}
+  pinned: {image: 'nginx@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'}
   web:
     build: {image: nested:9.9.9}
     image: nginx:1.21.0

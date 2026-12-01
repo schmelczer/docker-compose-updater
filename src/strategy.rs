@@ -9,14 +9,14 @@ pub fn select_target_version<'a>(
     let matching = available
         .iter()
         .filter(|v| v.prefix.as_deref() == prefix && v.suffix.as_deref() == suffix);
-    let latest = matching.clone().max_by(|a, b| a.version.cmp(&b.version))?;
+    let latest = matching.clone().max_by(|a, b| a.compare(b))?;
     match strategy {
         UpdateStrategy::Latest => Some(latest),
         UpdateStrategy::LatestPatchOfPreviousMinor => {
             let latest_line = (latest.version.major, latest.version.minor);
             matching
                 .filter(|v| (v.version.major, v.version.minor) < latest_line)
-                .max_by(|a, b| a.version.cmp(&b.version))
+                .max_by(|a, b| a.compare(b))
         }
     }
 }

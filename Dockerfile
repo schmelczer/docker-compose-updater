@@ -1,4 +1,4 @@
-FROM public.ecr.aws/docker/library/rust:1.85.1-alpine AS builder
+FROM public.ecr.aws/docker/library/rust:1.99.0-alpine3.24 AS builder
 
 RUN apk add --no-cache musl-dev openssl-dev openssl-libs-static
 
@@ -7,9 +7,9 @@ WORKDIR /app
 COPY Cargo.toml Cargo.lock ./
 COPY src ./src
 
-RUN cargo build --release
+RUN cargo build --locked --release
 
-FROM public.ecr.aws/docker/library/alpine:3.21.8
+FROM public.ecr.aws/docker/library/alpine:3.24.4
 
 RUN apk add --no-cache ca-certificates tzdata curl
 

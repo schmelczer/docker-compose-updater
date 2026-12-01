@@ -1,7 +1,7 @@
 use crate::{compose::updater::ComposeUpdater, config::Config, health::Health};
 use anyhow::{ensure, Context, Result};
 use cron::Schedule;
-use std::{str::FromStr, time::Duration};
+use std::str::FromStr;
 use tokio::time::{sleep, Instant};
 use tracing::{error, info};
 
@@ -30,19 +30,20 @@ impl Scheduler {
             "Starting scheduler with cron expression: {}",
             self.config.schedule
         );
+        ensure!(
+            self.schedule.upcoming(chrono::Utc).next().is_some(),
+            "Schedule has no future occurrences"
+        );
         loop {
             if let Err(error) = self.run_once().await {
                 error!("{:#}", error);
             }
-            let delay = if let Some(next) = self.schedule.upcoming(chrono::Utc).next() {
-                info!("Next update scheduled for: {}", next);
-                (next - chrono::Utc::now())
-                    .to_std()
-                    .unwrap_or_default()
-                    .max(Duration::from_secs(1))
-            } else {
-                Duration::from_secs(60)
+            let Some(next) = self.schedule.upcoming(chrono::Utc).next() else {
+                info!("Schedule has completed");
+                return Ok(());
             };
+            info!("Next update scheduled for: {next}");
+            let delay = (next - chrono::Utc::now()).to_std().unwrap_or_default();
             sleep(delay).await;
         }
     }
@@ -62,11 +63,9 @@ impl Scheduler {
         let start = Instant::now();
         info!("Starting update cycle");
         let report = self.updater.update_all_compose_files().await;
-        ensure!(
-            report.files_found > 0,
-            "No compose files found under configured compose_paths: {:?}",
-            self.config.compose_paths
-        );
+        for skipped in &report.skipped_services {
+            info!("Skipped service {skipped}");
+        }
         for error in &report.errors {
             error!("Update error: {}", error);
         }
@@ -75,6 +74,11 @@ impl Scheduler {
             "Update cycle completed with {} error(s); {} file(s) updated",
             report.errors.len(),
             report.updated_files.len()
+        );
+        ensure!(
+            report.files_found > 0,
+            "No compose files found under configured compose_paths: {:?}",
+            self.config.compose_paths
         );
         let action = if self.config.dry_run {
             "would update"

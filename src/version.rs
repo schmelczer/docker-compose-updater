@@ -13,9 +13,16 @@ pub struct VersionInfo {
     pub prefix: Option<String>,
     pub suffix: Option<String>,
     pub original: String,
+    extra_components: Vec<u64>,
 }
 
 impl VersionInfo {
+    pub(crate) fn compare(&self, other: &Self) -> std::cmp::Ordering {
+        self.version
+            .cmp(&other.version)
+            .then_with(|| self.extra_components.cmp(&other.extra_components))
+    }
+
     /// Parses a container image tag into a VersionInfo struct
     ///
     /// # Examples
@@ -30,14 +37,19 @@ impl VersionInfo {
     /// ```
     pub fn from_tag(tag: &str) -> Option<Self> {
         let captures = VERSION_REGEX.captures(tag)?;
-        let version = captures["version"]
-            .split('.')
-            .chain(std::iter::repeat("0"))
-            .take(3)
-            .collect::<Vec<_>>()
-            .join(".");
+        let mut parts = captures["version"].split('.').map(str::parse::<u64>);
+        let version = Version::new(
+            parts.next()?.ok()?,
+            parts.next()?.ok()?,
+            parts.next().transpose().ok()?.unwrap_or(0),
+        );
+        let mut extra_components: Vec<_> = parts.collect::<Result<_, _>>().ok()?;
+        while extra_components.last() == Some(&0) {
+            extra_components.pop();
+        }
         Some(Self {
-            version: Version::parse(&version).ok()?,
+            version,
+            extra_components,
             prefix: (!captures["prefix"].is_empty()).then(|| captures["prefix"].to_owned()),
             suffix: (!captures["suffix"].is_empty()).then(|| captures["suffix"].to_owned()),
             original: tag.to_owned(),

@@ -433,6 +433,7 @@ fn create_test_config() -> Config {
     registries.insert(
         "docker.io".to_string(),
         RegistryConfig {
+            trusted_auth_origins: vec![],
             url: "https://registry-1.docker.io".to_string(),
             auth_token: None,
             username: None,
@@ -441,6 +442,7 @@ fn create_test_config() -> Config {
     registries.insert(
         "ghcr.io".to_string(),
         RegistryConfig {
+            trusted_auth_origins: vec![],
             url: "https://ghcr.io".to_string(),
             auth_token: None,
             username: None,

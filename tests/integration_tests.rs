@@ -1,6 +1,5 @@
 use docker_compose_updater::compose::{parser::ComposeFile, updater::ComposeUpdater};
 use docker_compose_updater::config::{Config, RegistryConfig, UpdateStrategy};
-use docker_compose_updater::registry::{Client, ImageRef};
 use std::collections::HashMap;
 use std::io::Write;
 use std::path::PathBuf;
@@ -146,55 +145,12 @@ fn test_dollar_var_and_unset_var_expansion() {
     assert!(expanded.contains("token: "));
 }
 
-#[tokio::test]
-#[ignore = "Only run in CI with GITHUB_TOKEN set"]
-async fn test_ghcr_authentication_e2e() {
-    let github_token = std::env::var("GITHUB_TOKEN").expect("GITHUB_TOKEN must be set");
-
-    let mut registries = HashMap::new();
-    registries.insert(
-        "docker.io".to_string(),
-        RegistryConfig {
-            url: "https://registry-1.docker.io".to_string(),
-            auth_token: None,
-            username: None,
-        },
-    );
-    registries.insert(
-        "ghcr.io".to_string(),
-        RegistryConfig {
-            url: "https://ghcr.io".to_string(),
-            auth_token: Some(github_token),
-            username: None,
-        },
-    );
-
-    let config = Config {
-        compose_paths: vec![PathBuf::from("./test")],
-        schedule: "0 0 2 * * *".to_string(),
-        registries,
-        update_strategy: UpdateStrategy::LatestPatchOfPreviousMinor,
-        ignore_images: vec!["localhost".to_string()],
-        dry_run: true,
-        ..Config::default()
-    };
-
-    let client = Client::new(config);
-    let image_ref = ImageRef::parse("ghcr.io/schmelczer/vault-link:0.5.1").unwrap();
-
-    let versions = client.get_available_versions(&image_ref).await.unwrap();
-    assert!(!versions.is_empty());
-    assert!(
-        versions.iter().any(|v| v.version.to_string() == "0.5.1"),
-        "Should find version 0.5.1"
-    );
-}
-
 fn create_test_config() -> Config {
     let mut registries = HashMap::new();
     registries.insert(
         "docker.io".to_string(),
         RegistryConfig {
+            trusted_auth_origins: vec![],
             url: "https://registry-1.docker.io".to_string(),
             auth_token: None,
             username: None,
@@ -210,4 +166,67 @@ fn create_test_config() -> Config {
         dry_run: true,
         ..Config::default()
     }
+}
+
+#[tokio::test]
+async fn slow_registry_does_not_delay_writes_for_independent_files() {
+    use axum::{routing::get, Json, Router};
+    use std::{fs, sync::Arc, time::Duration};
+    use tokio::{net::TcpListener, sync::Notify};
+
+    let root = tempfile::tempdir().unwrap();
+    let fast = root.path().join("fast.yml");
+    let slow = root.path().join("slow.yml");
+    fs::write(&fast, "services: {app: {image: fast.test/app:1.0}}").unwrap();
+    fs::write(&slow, "services: {app: {image: slow.test/app:1.0}}").unwrap();
+    let release = Arc::new(Notify::new());
+    let gate = release.clone();
+    let listing = || Json(serde_json::json!({"name":"app","tags":["2.0"]}));
+    let app = Router::new()
+        .route("/fast/v2/app/tags/list", get(async move || listing()))
+        .route(
+            "/slow/v2/app/tags/list",
+            get(move || {
+                let gate = gate.clone();
+                async move {
+                    gate.notified().await;
+                    listing()
+                }
+            }),
+        );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let mut config = Config {
+        compose_paths: vec![root.path().into()],
+        update_strategy: UpdateStrategy::Latest,
+        registry_request_interval_ms: 0,
+        ..Config::default()
+    };
+    for name in ["slow", "fast"] {
+        config.registries.insert(
+            format!("{name}.test"),
+            RegistryConfig {
+                url: format!("http://{addr}/{name}"),
+                trusted_auth_origins: vec![],
+                username: None,
+                auth_token: None,
+            },
+        );
+    }
+    let run =
+        tokio::spawn(async move { ComposeUpdater::new(config).update_all_compose_files().await });
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !fs::read_to_string(&fast).unwrap().contains("app:2.0") {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(fs::read_to_string(&slow).unwrap().contains("app:1.0"));
+    release.notify_one();
+    let report = run.await.unwrap();
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    assert_eq!(report.updated_files.len(), 2);
+    server.abort();
 }

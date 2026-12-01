@@ -184,6 +184,7 @@ fn test_registry_configuration() {
     registries.insert(
         "simple.registry.com".to_string(),
         RegistryConfig {
+            trusted_auth_origins: vec![],
             url: "https://simple.registry.com".to_string(),
             auth_token: None,
             username: None,
@@ -192,6 +193,7 @@ fn test_registry_configuration() {
     registries.insert(
         "auth.registry.com".to_string(),
         RegistryConfig {
+            trusted_auth_origins: vec![],
             url: "https://auth.registry.com".to_string(),
             auth_token: Some("secret-token".to_string()),
             username: None,
@@ -338,4 +340,29 @@ registries:
     let docker_io = &config.registries["docker.io"];
     assert_eq!(docker_io.url, "https://mirror.internal");
     assert_eq!(docker_io.username.as_deref(), Some("andras"));
+}
+
+#[test]
+fn safety_settings_reject_typos_and_empty_patterns() {
+    for yaml in [
+        "dry-run: true",
+        "compose_path: [.]",
+        "registries: {test: {url: 'https://test', auth-token: example}}",
+        "ignore_images: ['${DCU_UNSET_IGNORE_PATTERN}']",
+    ] {
+        let mut file = NamedTempFile::new().unwrap();
+        file.write_all(yaml.as_bytes()).unwrap();
+        assert!(Config::load(file.path().into()).is_err());
+    }
+}
+
+#[test]
+fn yaml_metacharacters_in_environment_values_remain_literal() {
+    let token = "test\"\\n\n# example: [quoted]";
+    std::env::set_var("DCU_LITERAL_TEST_TOKEN", token);
+    let mut file = NamedTempFile::new().unwrap();
+    file.write_all(br#"registries: {test: {url: "https://example.test", auth_token: "${DCU_LITERAL_TEST_TOKEN}"}}"#).unwrap();
+    let config = Config::load(file.path().into()).unwrap();
+    std::env::remove_var("DCU_LITERAL_TEST_TOKEN");
+    assert_eq!(config.registries["test"].auth_token.as_deref(), Some(token));
 }

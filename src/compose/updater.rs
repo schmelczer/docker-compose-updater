@@ -3,9 +3,10 @@ use crate::config::{Config, UpdateStrategy};
 use crate::registry::{Client as RegistryClient, ImageRef};
 use crate::strategy::select_target_version;
 use crate::version::VersionInfo;
-use anyhow::{ensure, Context, Result};
-use std::collections::BTreeMap;
-use std::fs;
+use anyhow::Result;
+use futures_util::{stream, StreamExt};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use tracing::{debug, info, warn};
 
 pub struct ComposeUpdater {
@@ -13,15 +14,29 @@ pub struct ComposeUpdater {
     registry_client: RegistryClient,
 }
 
+#[derive(Default)]
 pub struct UpdateReport {
+    pub yaml_scanned: usize,
     pub files_found: usize,
     pub updated_files: Vec<String>,
-    /// Human-readable failures collected during the run (one per failed service,
-    /// file, or path). Non-empty means the cycle was degraded but did not abort:
-    /// every other service and file was still processed and successful updates
-    /// were still written.
+    pub skipped_services: Vec<String>,
     pub errors: Vec<String>,
 }
+
+struct PendingFile {
+    file: ComposeFile,
+    tags: BTreeMap<String, String>,
+    remaining_services: usize,
+}
+
+struct Lookup {
+    file: PathBuf,
+    service: ServiceImage,
+    current: VersionInfo,
+}
+
+// Group by registry, then repository. Tags and errors live for one lookup only.
+type RegistryJobs = BTreeMap<String, BTreeMap<String, Vec<Lookup>>>;
 
 impl ComposeUpdater {
     pub fn new(config: Config) -> Self {
@@ -33,163 +48,219 @@ impl ComposeUpdater {
     }
 
     pub async fn update_all_compose_files(&self) -> UpdateReport {
-        let mut updated_files = Vec::new();
-        let mut files_found = 0;
-        let mut errors = Vec::new();
-
-        for compose_path in &self.config.compose_paths {
-            for entry in walkdir::WalkDir::new(compose_path).follow_links(true) {
+        let mut report = UpdateReport::default();
+        let mut seen = HashSet::new();
+        let mut pending = HashMap::new();
+        let mut jobs = RegistryJobs::new();
+        for root in &self.config.compose_paths {
+            // Explicit roots may be symlinks. Confine nested links to the resolved root.
+            let root = match root.canonicalize() {
+                Ok(path) => path,
+                Err(e) => {
+                    report.errors.push(format!("path {}: {e}", root.display()));
+                    continue;
+                }
+            };
+            let entries = walkdir::WalkDir::new(&root)
+                .follow_links(true)
+                .into_iter()
+                .filter_entry(|entry| {
+                    !entry.path_is_symlink()
+                        || entry
+                            .path()
+                            .canonicalize()
+                            .is_ok_and(|path| path.starts_with(&root))
+                });
+            for entry in entries {
                 let entry = match entry {
                     Ok(entry) => entry,
-                    Err(error) => {
-                        errors.push(format!("path {}: {}", compose_path.display(), error));
+                    Err(e) => {
+                        report.errors.push(format!("path {}: {e}", root.display()));
                         continue;
                     }
                 };
+                let path = entry.path();
                 if !entry.file_type().is_file()
-                    || !matches!(
-                        entry.path().extension().and_then(|ext| ext.to_str()),
-                        Some("yml" | "yaml")
-                    )
+                    || (entry.depth() != 0
+                        && !matches!(
+                            path.extension().and_then(|e| e.to_str()),
+                            Some("yml" | "yaml")
+                        ))
                 {
                     continue;
                 }
-                files_found += 1;
-                let file_path = entry.path().to_string_lossy().into_owned();
-                // A failure on one file (or one service within it) must not abort
-                // the rest of the run: collect it and keep going.
-                match self.update_compose_file(&file_path).await {
-                    Ok((updated, file_errors)) => {
-                        if updated {
-                            updated_files.push(file_path);
-                        }
-                        errors.extend(file_errors);
+                let path = match path.canonicalize() {
+                    Ok(path) if path.starts_with(&root) => path,
+                    Ok(_) => continue,
+                    Err(e) => {
+                        report.errors.push(format!("file {}: {e}", path.display()));
+                        continue;
                     }
-                    Err(e) => errors.push(format!("file {}: {:#}", file_path, e)),
+                };
+                if !seen.insert(path.clone()) {
+                    continue;
+                }
+                report.yaml_scanned += 1;
+                match self.plan_file(&path, entry.depth() == 0, &mut jobs, &mut report) {
+                    Ok(Some(file)) => {
+                        pending.insert(path.to_owned(), file);
+                    }
+                    Ok(None) => {}
+                    Err(e) => report
+                        .errors
+                        .push(format!("file {}: {e:#}", path.display())),
                 }
             }
         }
 
-        UpdateReport {
-            files_found,
-            updated_files,
-            errors,
+        // Progress on one registry never waits for another registry's cooldown.
+        let registries = jobs.into_values().map(|repos| {
+            Box::pin(stream::iter(repos.into_values()).then(|uses| async move {
+                let versions = self
+                    .registry_client
+                    .get_available_versions(&uses[0].service.image_ref)
+                    .await;
+                (uses, versions)
+            }))
+        });
+        let mut completed = stream::select_all(registries);
+        while let Some((uses, versions)) = completed.next().await {
+            for usage in uses {
+                let path = usage.file;
+                let service = usage.service;
+                let file = pending
+                    .get_mut(&path)
+                    .expect("service belongs to a pending file");
+                match &versions {
+                    Ok(versions) => {
+                        if let Some(tag) = choose_new_tag(
+                            &service.image_ref,
+                            &usage.current,
+                            versions,
+                            &self.config.update_strategy,
+                        ) {
+                            file.tags.insert(service.service_name, tag);
+                        }
+                    }
+                    Err(e) => report.errors.push(format!(
+                        "service {} in {} ({}): {e:#}",
+                        service.service_name,
+                        path.display(),
+                        service.image_ref
+                    )),
+                }
+                file.remaining_services -= 1;
+                if file.remaining_services == 0 {
+                    let file = pending.remove(&path).unwrap();
+                    if let Err(e) = self.finish_file(&path, file, &mut report) {
+                        report
+                            .errors
+                            .push(format!("file {}: {e:#}", path.display()));
+                    }
+                }
+            }
         }
+        report
     }
 
-    /// Updates every service in a single compose file. Returns whether the file
-    /// was modified along with a list of per-service failures. A transient
-    /// registry error on one service is recorded and skipped rather than
-    /// aborting the file, so unrelated services still get updated and written.
-    async fn update_compose_file(&self, file_path: &str) -> Result<(bool, Vec<String>)> {
-        info!("Processing compose file: {}", file_path);
-
-        let compose_file = ComposeFile::read(file_path)?;
-        let mut tags = BTreeMap::new();
-        let mut errors = Vec::new();
-
-        for service in compose_file.images()? {
-            if self.config.is_image_ignored(&service.image_ref.to_string()) {
-                debug!("Skipping ignored image: {}", service.image_ref);
-                continue;
-            }
-
-            match self.update_service_image(&service).await {
-                Ok(Some(tag)) => {
-                    tags.insert(service.service_name, tag);
-                }
-                Ok(None) => {
-                    debug!(
-                        "No update needed for {}: {}",
-                        service.service_name, service.image_ref
-                    );
-                }
-                Err(e) => {
-                    let msg = format!("service {}: {:#}", service.service_name, e);
-                    warn!("Failed to update {} in {}", msg, file_path);
-                    errors.push(msg);
-                }
-            }
-        }
-
-        if tags.is_empty() {
-            return Ok((false, errors));
-        }
-
-        let (content, applied) = compose_file.replace_image_tags(&tags)?;
-        for (service, tag) in &tags {
-            if applied.contains(service.as_str()) {
-                let image = compose_file.document["services"][service]["image"]
-                    .as_str()
-                    .unwrap();
-                let (repository, _) = image.rsplit_once(':').unwrap();
-                info!("Updated {service}: {image} -> {repository}:{tag}");
-            } else {
-                let message = format!(
-                    "service {service} in {file_path}: could not safely edit the image tag in place"
-                );
-                warn!("{message}");
-                errors.push(message);
-            }
-        }
-
-        let updated = !applied.is_empty();
-        if updated {
-            self.write_updated_content(file_path, &compose_file.original_content, content)?;
-        }
-
-        Ok((updated, errors))
-    }
-
-    fn write_updated_content(
+    fn plan_file(
         &self,
-        file_path: &str,
-        original_content: &str,
-        content: String,
-    ) -> Result<()> {
-        if self.config.dry_run {
-            info!("Dry run: would update {}", file_path);
-        } else {
-            // Registry lookups can take minutes. Check the entire snapshot, not
-            // just the image lines, immediately before writing so edits to other
-            // properties and comments are protected as well.
-            let current_content = fs::read_to_string(file_path)
-                .context("Could not re-read Compose file before writing; update skipped")?;
-            ensure!(
-                current_content == original_content,
-                "Compose file changed during registry lookups; update skipped, retry on the next run"
-            );
-            fs::write(file_path, content)?;
-            info!("Updated compose file: {}", file_path);
-        }
-        Ok(())
-    }
-
-    async fn update_service_image(&self, service: &ServiceImage) -> Result<Option<String>> {
-        let Some(current) = VersionInfo::from_tag(&service.image_ref.tag) else {
-            debug!(
-                "Skipping non-semver tag '{}' for service {}",
-                service.image_ref.tag, service.service_name
-            );
+        path: &Path,
+        explicit: bool,
+        jobs: &mut RegistryJobs,
+        report: &mut UpdateReport,
+    ) -> Result<Option<PendingFile>> {
+        let Some(file) = ComposeFile::read_candidate(path, explicit)? else {
             return Ok(None);
         };
-
-        let available_versions = self
-            .registry_client
-            .get_available_versions(&service.image_ref)
-            .await?;
-
-        if available_versions.is_empty() {
-            warn!("No versions available for {}", service.image_ref);
-            return Ok(None);
+        report.files_found += 1;
+        let scan = file.scan_images()?;
+        report.errors.extend(
+            scan.errors
+                .into_iter()
+                .map(|e| format!("{}: {e}", path.display())),
+        );
+        report.skipped_services.extend(
+            scan.skipped
+                .into_iter()
+                .map(|s| format!("{}: {s}", path.display())),
+        );
+        let mut remaining_services = 0;
+        for service in scan.images {
+            let image = &service.image_ref;
+            let repository = image.repository();
+            let qualified = format!("{}/{repository}:{}", image.registry, image.tag);
+            let reason = if self.config.is_image_ignored(&qualified)
+                || self.config.is_image_ignored(&service.original)
+            {
+                "ignored by configuration"
+            } else if let Some(current) = VersionInfo::from_tag(&image.tag) {
+                jobs.entry(image.registry.clone())
+                    .or_default()
+                    .entry(repository)
+                    .or_default()
+                    .push(Lookup {
+                        file: path.to_owned(),
+                        service,
+                        current,
+                    });
+                remaining_services += 1;
+                continue;
+            } else {
+                "unversioned tag"
+            };
+            report.skipped_services.push(format!(
+                "{}: {}: {reason}",
+                path.display(),
+                service.service_name
+            ));
         }
+        Ok((remaining_services > 0).then(|| PendingFile {
+            file,
+            remaining_services,
+            tags: BTreeMap::new(),
+        }))
+    }
 
-        Ok(choose_new_tag(
-            &service.image_ref,
-            &current,
-            &available_versions,
-            &self.config.update_strategy,
-        ))
+    fn finish_file(
+        &self,
+        path: &Path,
+        pending: PendingFile,
+        report: &mut UpdateReport,
+    ) -> Result<()> {
+        if pending.tags.is_empty() {
+            return Ok(());
+        }
+        let (content, applied) = pending.file.replace_image_tags(&pending.tags)?;
+        for service in pending
+            .tags
+            .keys()
+            .filter(|s| !applied.contains(s.as_str()))
+        {
+            report.errors.push(format!(
+                "service {service} in {}: could not safely edit the image tag in place",
+                path.display()
+            ));
+        }
+        if !applied.is_empty() {
+            if !self.config.dry_run {
+                super::write::replace(path, &pending.file.original_content, &content)?;
+            }
+            let action = if self.config.dry_run {
+                "Would update"
+            } else {
+                "Updated"
+            };
+            for service in applied {
+                info!(
+                    "{action} {service} in {} to tag {}",
+                    path.display(),
+                    pending.tags[service]
+                );
+            }
+            report.updated_files.push(path.display().to_string());
+        }
+        Ok(())
     }
 }
 
@@ -223,7 +294,7 @@ fn choose_new_tag(
         return None;
     };
 
-    if target.version <= current.version {
+    if !target.compare(current).is_gt() {
         debug!("{} is already at or above the target {}", image_ref, target);
         return None;
     }
@@ -236,6 +307,7 @@ mod tests {
     use super::*;
     use crate::config::RegistryConfig;
     use axum::{routing::get, Json, Router};
+    use std::fs;
     use tempfile::TempDir;
     use tokio::net::TcpListener;
 
@@ -313,6 +385,7 @@ services:
         config.registries.insert(
             "test.registry".to_string(),
             RegistryConfig {
+                trusted_auth_origins: vec![],
                 url,
                 auth_token: None,
                 username: None,
@@ -395,5 +468,92 @@ services:
 
         let result = choose_new_tag(&image, &current, &available, &UpdateStrategy::Latest);
         assert_eq!(result, Some("v1.26.0-alpine".to_string()));
+    }
+}
+
+#[cfg(all(test, unix))]
+mod discovery_tests {
+    use super::*;
+    use axum::{routing::get, Json, Router};
+    use std::{
+        fs,
+        os::unix::fs::{symlink, PermissionsExt},
+        sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        },
+    };
+    use tempfile::TempDir;
+    use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn discovery_and_lookup_scope_and_lossless_updates() {
+        let directory = TempDir::new().unwrap();
+        let root = directory.path().join("stacks");
+        let outside = directory.path().join("other");
+        fs::create_dir(&root).unwrap();
+        fs::create_dir(&outside).unwrap();
+        let contents = "services:\n  db: {image: db:23.3.7.5-alpine}\n";
+        let stack = root.join("compose.yml");
+        fs::write(&stack, contents).unwrap();
+        fs::set_permissions(&stack, fs::Permissions::from_mode(0o640)).unwrap();
+        #[cfg(target_os = "linux")]
+        xattr::set(&stack, "user.review-test", b"preserve").unwrap();
+        fs::write(outside.join("external.yml"), contents).unwrap();
+        symlink(&outside, root.join("external")).unwrap();
+        symlink(&stack, root.join("alias.yml")).unwrap();
+        fs::write(root.join("settings.yml"), "settings: true").unwrap();
+        fs::write(root.join("other.yaml"), "[something, else]").unwrap();
+        let second = root.join("worker.yml");
+        fs::write(&second, "services:\n  worker: {image: db:24.04}\n  ignored: {image: docker.io/library/skip:1.0}\n  parameter: {image: 'db:${VERSION}'}\n  broken: {image: 'bad tag'}\n").unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let count = calls.clone();
+        let app = Router::new().route("/v2/library/db/tags/list", get(move || {
+            count.fetch_add(1, Ordering::Relaxed);
+            async { Json(serde_json::json!({"name":"library/db","tags":["23.3.7.6-alpine", "24.10"]})) }
+        }));
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let mut config = Config {
+            compose_paths: vec![root, stack.clone()],
+            update_strategy: UpdateStrategy::Latest,
+            ignore_images: vec!["docker.io/library/skip".into()],
+            registry_request_interval_ms: 0,
+            ..Config::default()
+        };
+        config.registries.get_mut("docker.io").unwrap().url = url;
+        let updater = ComposeUpdater::new(config);
+        let report = updater.update_all_compose_files().await;
+        assert_eq!(report.files_found, 2);
+        assert_eq!(report.yaml_scanned, 4);
+        assert_eq!(report.errors.len(), 1, "{:?}", report.errors);
+        assert!(report.errors[0].contains("invalid image"));
+        assert_eq!(report.skipped_services.len(), 2);
+        assert_eq!(report.updated_files.len(), 2);
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        assert!(fs::read_to_string(second).unwrap().contains("db:24.10"));
+        assert_eq!(
+            fs::read_to_string(&stack).unwrap(),
+            contents.replace(".7.5", ".7.6")
+        );
+        assert_eq!(
+            fs::metadata(&stack).unwrap().permissions().mode() & 0o777,
+            0o640
+        );
+        #[cfg(target_os = "linux")]
+        assert_eq!(
+            xattr::get(&stack, "user.review-test").unwrap().unwrap(),
+            b"preserve"
+        );
+        assert_eq!(
+            fs::read_to_string(outside.join("external.yml")).unwrap(),
+            contents
+        );
+
+        updater.update_all_compose_files().await;
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
+        server.abort();
     }
 }

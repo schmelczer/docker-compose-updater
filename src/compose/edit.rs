@@ -1,8 +1,8 @@
 use super::parser::{parse_document, ComposeFile};
-use anyhow::{Context, Result};
+use anyhow::{ensure, Context, Result};
 use saphyr_parser::{Event, Parser, ScalarStyle};
 use serde_yaml::Value;
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Range;
 
 impl ComposeFile {
@@ -10,15 +10,13 @@ impl ComposeFile {
         &self,
         tags: &'a BTreeMap<String, String>,
     ) -> Result<(String, HashSet<&'a str>)> {
-        let mut tags_by_image = BTreeMap::<&str, BTreeSet<&str>>::new();
-        let mut desired_images = BTreeMap::new();
-        for (service, tag) in tags {
-            let image = self.document["services"][service]["image"]
-                .as_str()
-                .context("Service has no image property")?;
-            let (repository, _) = image.rsplit_once(':').context("Image has no version tag")?;
-            tags_by_image.entry(image).or_default().insert(tag);
-            desired_images.insert(service.as_str(), format!("{repository}:{tag}"));
+        let mut images = HashSet::new();
+        for service in tags.keys() {
+            images.insert(
+                self.document["services"][service]["image"]
+                    .as_str()
+                    .context("Service has no image property")?,
+            );
         }
 
         let original = &self.original_content;
@@ -34,7 +32,7 @@ impl ComposeFile {
             else {
                 continue;
             };
-            let Some(replacements) = tags_by_image.get(image.as_ref()) else {
+            if !images.contains(image.as_ref()) {
                 continue;
             };
             let (_, tag) = image.rsplit_once(':').expect("matched versioned image");
@@ -46,44 +44,101 @@ impl ComposeFile {
                 .get(start..end)
                 .context("Invalid Compose YAML scalar span")?;
             if let Some(range) = tag_range(raw, style, tag) {
-                candidates.push((start + range.start..start + range.end, replacements));
+                candidates.push((start + range.start..start + range.end, image.into_owned()));
             }
         }
 
-        let mut content = original.clone();
-        let mut settings = compose_settings(self.document.clone());
+        // Give each source scalar a distinct tag, then let YAML itself resolve
+        // inheritance. This maps all service images to their source in one parse.
+        let mut prefix = String::from("dcu-source-");
+        let serialized = serde_yaml::to_string(&self.document)?;
+        while serialized.contains(&prefix) {
+            prefix.push('x');
+        }
+        let mut probes = HashMap::new();
+        let mut marked_text = String::with_capacity(original.len());
+        let mut offset = 0;
+        for (index, (range, image)) in candidates.iter().enumerate() {
+            let repository = image.rsplit_once(':').context("Image has no tag")?.0;
+            let marker = format!("{prefix}{index}");
+            probes.insert(format!("{repository}:{marker}"), index);
+            marked_text.push_str(&original[offset..range.start]);
+            marked_text.push_str(&marker);
+            offset = range.end;
+        }
+        marked_text.push_str(&original[offset..]);
+        let mut marked = compose_settings(parse_document(&marked_text)?);
+        let mut requested = BTreeMap::<usize, &str>::new();
+        let mut blocked = HashSet::new();
+        let mut sources = Vec::new();
+        for (service, tag) in tags {
+            let value = &mut marked["services"][service]["image"];
+            if let Some(&index) = value.as_str().and_then(|s| probes.get(s)) {
+                if requested
+                    .insert(index, tag)
+                    .is_some_and(|previous| previous != tag)
+                {
+                    blocked.insert(index);
+                }
+                sources.push((service.as_str(), index));
+                *value = Value::Null;
+            }
+        }
+        // A marker still present in any setting (including a key or another
+        // service's image) makes updating that source unsafe.
+        block_referenced_sources(&marked, &probes, &mut blocked);
+        let mut content = String::with_capacity(original.len());
+        let mut offset = 0;
+        for (index, (range, _)) in candidates.iter().enumerate() {
+            if let Some(tag) = requested.get(&index).filter(|_| !blocked.contains(&index)) {
+                content.push_str(&original[offset..range.start]);
+                content.push_str(tag);
+                offset = range.end;
+            }
+        }
+        content.push_str(&original[offset..]);
+        let mut expected = compose_settings(self.document.clone());
         let mut applied = HashSet::new();
-        // Work backwards so earlier source offsets remain valid if tag lengths change.
-        for (range, replacements) in candidates.into_iter().rev() {
-            for tag in replacements {
-                let mut trial = content.clone();
-                trial.replace_range(range.clone(), tag);
-                let Ok(parsed) = parse_document(&trial) else {
-                    continue;
-                };
-                let parsed = compose_settings(parsed);
-                let mut expected = settings.clone();
-                let mut changed = Vec::new();
-                for (&service, image) in &desired_images {
-                    let actual = &parsed["services"][service]["image"];
-                    let previous = &mut expected["services"][service]["image"];
-                    if actual.as_str() == Some(image) && actual != previous {
-                        *previous = actual.clone();
-                        changed.push(service);
-                    }
-                }
-                // A source scalar can be inherited or referenced by aliases. Accept it
-                // only when all of its effects are requested service image changes.
-                if !changed.is_empty() && parsed == expected {
-                    content = trial;
-                    settings = parsed;
-                    applied.extend(changed);
-                    break;
-                }
+        for (service, index) in sources {
+            if !blocked.contains(&index) {
+                let repository = candidates[index].1.rsplit_once(':').unwrap().0;
+                expected["services"][service]["image"] =
+                    format!("{repository}:{}", tags[service]).into();
+                applied.insert(service);
             }
         }
-
+        ensure!(
+            compose_settings(parse_document(&content)?) == expected,
+            "Could not verify Compose image edits"
+        );
         Ok((content, applied))
+    }
+}
+
+fn block_referenced_sources(
+    value: &Value,
+    probes: &HashMap<String, usize>,
+    blocked: &mut HashSet<usize>,
+) {
+    match value {
+        Value::Mapping(mapping) => {
+            for (key, value) in mapping {
+                block_referenced_sources(key, probes, blocked);
+                block_referenced_sources(value, probes, blocked);
+            }
+        }
+        Value::Sequence(values) => {
+            for value in values {
+                block_referenced_sources(value, probes, blocked);
+            }
+        }
+        Value::Tagged(tagged) => block_referenced_sources(&tagged.value, probes, blocked),
+        Value::String(s) => {
+            if let Some(&index) = probes.get(s) {
+                blocked.insert(index);
+            }
+        }
+        _ => {}
     }
 }
 

@@ -86,7 +86,7 @@ docker compose up -d --build
 ```
 
 Place the Compose files you want to update in `compose-files/`. Ensure UID 1000
-can write to them and read `config.yaml`.
+owns the files, can create and rename files in their directories, and can read `config.yaml`. Mount the directory containing the files so atomic replacement is available.
 
 ### Command Line Usage
 
@@ -115,9 +115,11 @@ that backend using `Retry-After`, or exponential waits of 5, 10, 20, 40 and 80
 seconds when the header is absent or invalid. Cooldowns also apply to subsequent
 images if retries are exhausted. Warnings include the image and backend.
 
-Tag listings can contain up to 250,000 tags per image. If a listing exceeds that
-limit or repeats a page, the updater skips that image, records a failed cycle,
-and continues checking the other images.
+Each cycle lists a repository once for all its services. Different registries
+can make progress independently. Each listing has a 15-minute deadline and
+limits of 250,000 tags, 1,024 pages, and 4 MiB per response. Exceeding a limit
+or repeating a page fails that lookup. A Retry-After above five minutes ends
+the lookup immediately and applies a five-minute cooldown to that backend.
 
 ## Update Strategies
 
@@ -164,6 +166,7 @@ The service handles complex versioning schemes intelligently:
 
 ### Supported Version Formats
 - **Standard Semantic Versions**: `1.2.3`, `2.0.1`
+- **Numeric release components**: `24.04` and `23.3.7.5` compare numerically across all components. Updates retain the exact published tag.
 - **Prefixed Versions**: `v1.2.3`, `release-1.0.0`, `build123-2.1.0`
 - **Suffixed Versions**: `1.2.3-alpine`, `2.0.1-slim`, `1.5.0-ubuntu20.04`
 - **Combined**: `v1.2.3-alpine-slim`, `release-2.0.1-final`
@@ -203,7 +206,19 @@ registries:
   "your-registry.company.com":
     url: "https://your-registry.company.com"
     auth_token: "${COMPANY_REGISTRY_TOKEN}"
+    trusted_auth_origins: ["https://auth.company.com"]
 ```
+
+Registry authentication requires HTTPS. A token realm can use the registry's
+own origin or a configured trusted authentication origin. The standard token
+issuers for Docker Hub, GitLab.com and lscr.io are built in. Pagination and
+redirects stay on the originating registry or token endpoint's origin.
+
+Basic authentication uses the configured username and token. For private
+Amazon ECR, use username `AWS` and supply a current ECR login password at
+startup. For bearer authentication, a rejected credential triggers anonymous
+fallback for five minutes. Other token exchange failures leave credentials
+available for the next lookup.
 
 ## Supported Image Formats
 
@@ -241,8 +256,18 @@ change another setting, the updater reports an error for the affected services.
 Build-only services, empty images, and digest-pinned images are skipped. Files
 with no image updates are left untouched, and dry runs never write files.
 
-If a file changes during registry lookups, the updater leaves it untouched and
-reports a conflict; the next run reads the latest contents.
+Scans deduplicate resolved paths. Directory symlinks are followed within the
+configured root. To include an external target, add it to `compose_paths`.
+The update result counts files with a services section. Logs identify skipped
+services, including interpolated references, and invalid literal images fail
+the cycle while independent services can still update.
+
+Each write stages a temporary file in the same directory, preserves the file
+mode and ownership on Unix, and renames it into place. Linux writes also copy
+extended attributes, including access ACLs. Updater instances coordinate with
+an advisory file lock and recheck identity and contents immediately before
+replacement. External writers that ignore file locks can still race that final
+check.
 
 ## Health Monitoring & Observability
 
@@ -260,9 +285,13 @@ The service provides comprehensive monitoring capabilities:
   Docker health checks use this endpoint. Logs identify the affected images.
 
 The scheduler keeps running after a failed cycle. Docker reports the container
-as unhealthy until a successful cycle clears the failure.
+as unhealthy until a successful cycle clears the failure. A schedule with no
+future occurrence is rejected at startup. A finite schedule ends after its
+last run.
 
 ### Logging
+
+An explicit `-v` or `-vv` overrides `RUST_LOG`.
 ```bash
 # Configure logging level via environment variable
 RUST_LOG=debug  # For detailed debugging
@@ -347,6 +376,10 @@ cargo llvm-cov --html
 
 ## Configuration Reference
 
+Unknown configuration fields are errors. Environment references expand inside
+parsed YAML values. Empty ignore patterns are rejected. Ignore patterns match
+both the original image spelling and its fully qualified registry reference.
+
 ### Complete Configuration Example
 ```yaml
 # File/directory paths to scan for Docker Compose files
@@ -405,7 +438,7 @@ registries:
 - Review logs regularly for registry connectivity issues
 
 ### Resource Requirements
-- **Memory**: ~10-50MB during operation
+- **Memory**: Depends on the number of Compose documents and concurrent registry listings
 - **CPU**: Minimal during dormant periods, brief spikes during updates
 - **Network**: Requires outbound HTTPS access to configured registries
 - **Storage**: Minimal, only for configuration and temporary files

@@ -1,12 +1,15 @@
 use crate::config::{Config, RegistryConfig, DEFAULT_AUTH_USERNAME};
 use crate::version::VersionInfo;
-use anyhow::{anyhow, ensure, Result};
+use anyhow::{anyhow, ensure, Context, Result};
 use reqwest::{header::HeaderMap, Client as HttpClient, StatusCode};
 use std::collections::{HashMap, HashSet};
 use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, SystemTime};
 use tokio::time::{sleep, sleep_until, Instant};
-use tracing::{debug, warn};
+use tracing::warn;
+
+#[cfg(all(test, unix))]
+mod auth_tests;
 
 // Registries implementing the distribution spec (Docker Hub, ghcr.io, lscr.io)
 // cap `n` at 1000; a larger value is clamped, so 1000 minimises the number of
@@ -15,6 +18,11 @@ const OCI_PAGE_SIZE: usize = 1000;
 // Bound work per image while leaving room for repositories with many build and
 // architecture tags. Registry order does not guarantee version order, so a
 // listing that exceeds this budget cannot be used to choose an update.
+const MAX_PAGE_BYTES: usize = 4 * 1024 * 1024;
+const MAX_PAGES: usize = 1024;
+const SCAN_TIMEOUT: Duration = Duration::from_secs(15 * 60);
+const MAX_COOLDOWN: Duration = Duration::from_secs(5 * 60);
+const CREDENTIAL_RECHECK: Duration = Duration::from_secs(5 * 60);
 const MAX_TAGS_SCANNED: usize = 250_000;
 const MAX_RETRY_ATTEMPTS: u32 = 5;
 const MAX_AUTH_ATTEMPTS: u32 = 2;
@@ -37,6 +45,16 @@ pub struct ImageRef {
 }
 
 impl ImageRef {
+    pub(crate) fn repository(&self) -> String {
+        match &self.namespace {
+            Some(namespace) => format!("{}/{}", namespace, self.name),
+            None if self.registry == "docker.io" => {
+                format!("library/{}", self.name)
+            }
+            None => self.name.clone(),
+        }
+    }
+
     pub fn parse(image: &str) -> Result<Self> {
         let reference: oci_spec::distribution::Reference = image.parse()?;
         let repository = reference.repository();
@@ -88,14 +106,7 @@ struct FetchResult {
 pub struct Client {
     http_client: HttpClient,
     config: Config,
-    /// Registries whose configured credentials have been rejected, which are from
-    /// then on asked for anonymous tokens only. Re-offering credentials already
-    /// known to be bad costs a full retry budget per image and, on Docker Hub,
-    /// trips the failed-login throttle — whose 429s then delay the anonymous
-    /// request that would have worked. Config is only read at startup, so a
-    /// corrected token needs a restart anyway and this may live as long as the
-    /// client.
-    credentials_rejected: Mutex<HashSet<String>>,
+    credentials_rejected: Mutex<HashMap<String, Instant>>,
     /// Shared across pages and images so a successful request does not reset
     /// pacing, and exhausting one image's retries does not bypass a cooldown.
     next_request_at: Mutex<HashMap<String, Instant>>,
@@ -106,6 +117,19 @@ impl Client {
         let http_client = HttpClient::builder()
             .timeout(Duration::from_secs(HTTP_TIMEOUT_SECS))
             .connect_timeout(Duration::from_secs(HTTP_CONNECT_TIMEOUT_SECS))
+            // A redirect may carry credentials only within the original origin.
+            .redirect(reqwest::redirect::Policy::custom(|attempt| {
+                if attempt.previous().len() >= 10
+                    || attempt
+                        .previous()
+                        .first()
+                        .is_some_and(|first| first.origin() != attempt.url().origin())
+                {
+                    attempt.stop()
+                } else {
+                    attempt.follow()
+                }
+            }))
             .pool_idle_timeout(Duration::from_secs(POOL_IDLE_TIMEOUT_SECS))
             .build()
             .expect("failed to build HTTP client");
@@ -113,7 +137,7 @@ impl Client {
         Self {
             http_client,
             config,
-            credentials_rejected: Mutex::new(HashSet::new()),
+            credentials_rejected: Mutex::new(HashMap::new()),
             next_request_at: Mutex::new(HashMap::new()),
         }
     }
@@ -172,18 +196,31 @@ impl Client {
             // transient as one dropped while sending the request (`is_request`),
             // and reading it here lets both be retried.
             let fetched = async {
-                let response = self
+                let mut response = self
                     .http_client
                     .execute(
                         request
                             .try_clone()
                             .expect("registry GET requests are cloneable"),
                     )
-                    .await?;
+                    .await
+                    .map_err(reqwest::Error::without_url)?;
                 let status = response.status();
                 let headers = response.headers().clone();
-                let body = response.text().await?;
-                Ok::<_, reqwest::Error>(FetchResult {
+                let mut bytes = Vec::new();
+                while let Some(chunk) = response
+                    .chunk()
+                    .await
+                    .map_err(reqwest::Error::without_url)?
+                {
+                    ensure!(
+                        chunk.len() <= MAX_PAGE_BYTES - bytes.len(),
+                        "Registry response exceeds {MAX_PAGE_BYTES} bytes"
+                    );
+                    bytes.extend_from_slice(&chunk);
+                }
+                let body = String::from_utf8(bytes).context("Invalid UTF-8 registry response")?;
+                Ok::<_, anyhow::Error>(FetchResult {
                     status,
                     headers,
                     body,
@@ -200,10 +237,12 @@ impl Client {
                     // keep-alive connections) never reached this retry path
                     // before and aborted the whole update run. Retry them with
                     // the same bounded, exponential backoff used for 429s.
-                    if !is_transient_transport_error(&err) || attempt > MAX_RETRY_ATTEMPTS {
-                        return Err(
-                            anyhow::Error::new(err).context(format!("{operation_name} failed"))
-                        );
+                    if !err
+                        .downcast_ref::<reqwest::Error>()
+                        .is_some_and(is_transient_transport_error)
+                        || attempt > MAX_RETRY_ATTEMPTS
+                    {
+                        return Err(err.context(format!("{operation_name} failed")));
                     }
 
                     warn!(
@@ -231,7 +270,11 @@ impl Client {
                     rate_limit_delay
                 };
 
-                self.defer_requests(&backend, wait_duration);
+                self.defer_requests(&backend, wait_duration.min(MAX_COOLDOWN));
+                ensure!(
+                    wait_duration <= MAX_COOLDOWN,
+                    "{operation_name} rate limited beyond the maximum cooldown"
+                );
                 if attempt > MAX_RETRY_ATTEMPTS {
                     return Err(anyhow!(
                         "{} failed: Rate limited (429) after {} retries; backend cooldown {:?}",
@@ -260,44 +303,40 @@ impl Client {
             .ok_or_else(|| anyhow!("Unknown registry: {}", registry))
     }
 
-    fn build_repository_path(&self, image_ref: &ImageRef) -> String {
-        match &image_ref.namespace {
-            Some(namespace) => format!("{}/{}", namespace, image_ref.name),
-            None if image_ref.registry == "docker.io" => {
-                format!("library/{}", image_ref.name)
-            }
-            None => image_ref.name.clone(),
-        }
-    }
-
     /// Returns the semver-parseable versions on the page, the raw last tag (the
     /// `last=` cursor for the next page, regardless of whether it parsed as
     /// semver), and the raw number of tags on the page.
     fn parse_v2_response(
         &self,
         response_text: &str,
+        repository: &str,
     ) -> Result<(Vec<VersionInfo>, Option<String>, usize)> {
-        debug!("Parsing registry v2 response: {}", response_text);
-        let tags_response: serde_json::Value = serde_json::from_str(response_text)
-            .map_err(|e| anyhow!("Failed to parse registry response: {}", e))?;
-
-        let mut versions = Vec::new();
-        let mut raw_last_tag = None;
-        let mut raw_count = 0;
-
-        if let Some(tags) = tags_response.get("tags").and_then(|t| t.as_array()) {
-            for tag in tags {
-                if let Some(tag_str) = tag.as_str() {
-                    raw_count += 1;
-                    raw_last_tag = Some(tag_str.to_string());
-                    if let Some(version_info) = VersionInfo::from_tag(tag_str) {
-                        versions.push(version_info);
-                    }
-                }
-            }
+        #[derive(serde::Deserialize)]
+        struct Page {
+            name: String,
+            // The field is required, but several registries use null for no tags.
+            #[serde(deserialize_with = "serde::Deserialize::deserialize")]
+            tags: Option<Vec<String>>,
         }
-
-        Ok((versions, raw_last_tag, raw_count))
+        let page: Page =
+            serde_json::from_str(response_text).context("Invalid registry tag listing")?;
+        ensure!(
+            page.name == repository,
+            "Registry returned a listing for a different repository"
+        );
+        let mut tags = page.tags.unwrap_or_default();
+        static OCI_TAG: LazyLock<regex::Regex> =
+            LazyLock::new(|| regex::Regex::new(r"^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$").unwrap());
+        ensure!(
+            tags.iter().all(|tag| OCI_TAG.is_match(tag)),
+            "Registry listing contains an invalid tag"
+        );
+        let count = tags.len();
+        let versions = tags
+            .iter()
+            .filter_map(|tag| VersionInfo::from_tag(tag))
+            .collect();
+        Ok((versions, tags.pop(), count))
     }
 
     /// Lists the tags of an image via the registry v2 API, including Docker Hub:
@@ -307,8 +346,15 @@ impl Client {
     /// paginates by cursor instead of offset, so it has no such ceiling, and its
     /// 1000-tag pages need ~10x fewer requests. An incomplete scan is an error.
     pub async fn get_available_versions(&self, image_ref: &ImageRef) -> Result<Vec<VersionInfo>> {
+        tokio::time::timeout(SCAN_TIMEOUT, self.list_tags(image_ref))
+            .await
+            .with_context(|| format!("Registry scan timed out for {image_ref}"))?
+    }
+
+    async fn list_tags(&self, image_ref: &ImageRef) -> Result<Vec<VersionInfo>> {
         let registry_config = self.get_registry_config(&image_ref.registry)?;
-        let repo_path = self.build_repository_path(image_ref);
+        let base_url = reqwest::Url::parse(&registry_config.url)?;
+        let repo_path = image_ref.repository();
 
         let mut results = Vec::new();
         let mut last_tag: Option<String> = None;
@@ -316,6 +362,7 @@ impl Client {
         let mut uses_link_pagination = false;
         let mut bearer_token: Option<String> = None;
         let mut auth_attempts: u32 = 0;
+        let mut basic_auth = false;
         let mut tags_scanned: usize = 0;
         let mut scanned_pages = HashSet::new();
 
@@ -325,7 +372,7 @@ impl Client {
             } else {
                 format!(
                     "{}/v2/{repo_path}/tags/list?n={OCI_PAGE_SIZE}{}",
-                    registry_config.url,
+                    registry_config.url.trim_end_matches('/'),
                     if let Some(ref last) = last_tag {
                         format!("&last={last}")
                     } else {
@@ -338,67 +385,96 @@ impl Client {
                 !scanned_pages.contains(&url),
                 "Registry tag pagination repeated a page for {image_ref}"
             );
-            debug!("Registry API URL: {}", url);
+            ensure!(
+                scanned_pages.len() < MAX_PAGES,
+                "Registry tag listing exceeded {MAX_PAGES} pages for {image_ref}"
+            );
 
             let mut request = self.http_client.get(&url);
-            if let Some(token) = &bearer_token {
+            if basic_auth {
+                request = request.basic_auth(
+                    registry_config
+                        .username
+                        .as_deref()
+                        .unwrap_or(DEFAULT_AUTH_USERNAME),
+                    registry_config.auth_token.as_deref(),
+                );
+            } else if let Some(token) = &bearer_token {
                 request = request.bearer_auth(token);
             }
             let fetched = self
                 .fetch_with_retry(request, &format!("Registry v2 tag listing for {image_ref}"))
                 .await?;
 
-            let (new_tags, raw_last_tag, raw_count, link_next) = if fetched.status
-                == reqwest::StatusCode::UNAUTHORIZED
-            {
-                if auth_attempts >= MAX_AUTH_ATTEMPTS {
+            let (new_tags, raw_last_tag, raw_count, link_next) =
+                if fetched.status == reqwest::StatusCode::UNAUTHORIZED {
+                    if auth_attempts >= MAX_AUTH_ATTEMPTS {
+                        return Err(anyhow!(
+                            "Authentication failed after {} attempts for registry {}",
+                            auth_attempts,
+                            image_ref.registry
+                        ));
+                    }
+                    let Some(auth_header) = fetched.headers.get("www-authenticate") else {
+                        return Err(anyhow!(
+                            "Unauthorized request but no WWW-Authenticate header found"
+                        ));
+                    };
+                    let auth_str = auth_header
+                        .to_str()
+                        .map_err(|e| anyhow!("Invalid WWW-Authenticate header encoding: {}", e))?;
+                    ensure!(
+                        base_url.scheme() == "https",
+                        "Registry authentication requires HTTPS"
+                    );
+                    let scheme = auth_str.split_ascii_whitespace().next().unwrap_or("");
+                    if scheme.eq_ignore_ascii_case("Basic") {
+                        ensure!(
+                            !basic_auth && registry_config.auth_token.is_some(),
+                            "Basic authentication unavailable or rejected for {}",
+                            image_ref.registry
+                        );
+                        basic_auth = true;
+                    } else {
+                        ensure!(
+                            scheme.eq_ignore_ascii_case("Bearer"),
+                            "Unsupported registry authentication scheme"
+                        );
+                        basic_auth = false;
+                        bearer_token = Some(
+                            self.fetch_registry_v2_token(
+                                auth_str,
+                                &image_ref.registry,
+                                registry_config,
+                            )
+                            .await?,
+                        );
+                    }
+                    auth_attempts += 1;
+                    next_url = Some(url);
+                    continue;
+                } else if fetched.status.is_success() {
+                    let link_next = fetched
+                        .headers
+                        .get("link")
+                        .and_then(|h| h.to_str().ok())
+                        .and_then(|h| self.parse_link_header(h));
+
+                    // A page came back, so the current token works: give the next
+                    // 401 a fresh re-auth budget. Tokens expire (Docker Hub's last
+                    // 5 minutes) and a long scan can outlive one, which must not
+                    // exhaust the attempt cap and abandon the listing half-read.
+                    auth_attempts = 0;
+
+                    let (tags, raw_last_tag, raw_count) =
+                        self.parse_v2_response(&fetched.body, &repo_path)?;
+                    (tags, raw_last_tag, raw_count, link_next)
+                } else {
                     return Err(anyhow!(
-                        "Authentication failed after {} attempts for registry {}",
-                        auth_attempts,
-                        image_ref.registry
-                    ));
-                }
-                let Some(auth_header) = fetched.headers.get("www-authenticate") else {
-                    return Err(anyhow!(
-                        "Unauthorized request but no WWW-Authenticate header found"
+                        "Registry request for {image_ref} failed with status {}",
+                        fetched.status
                     ));
                 };
-                let auth_str = auth_header
-                    .to_str()
-                    .map_err(|e| anyhow!("Invalid WWW-Authenticate header encoding: {}", e))?;
-                // Answer the challenge even with no token configured: public
-                // repositories on Docker Hub and ghcr.io hand out a pull-scoped
-                // token to unauthenticated callers, and the tag listing is
-                // inaccessible without one.
-                bearer_token = Some(
-                    self.fetch_registry_v2_token(auth_str, &image_ref.registry, registry_config)
-                        .await?,
-                );
-                auth_attempts += 1;
-                next_url = Some(url);
-                continue;
-            } else if fetched.status.is_success() {
-                let link_next = fetched
-                    .headers
-                    .get("link")
-                    .and_then(|h| h.to_str().ok())
-                    .and_then(|h| self.parse_link_header(h));
-
-                // A page came back, so the current token works: give the next
-                // 401 a fresh re-auth budget. Tokens expire (Docker Hub's last
-                // 5 minutes) and a long scan can outlive one, which must not
-                // exhaust the attempt cap and abandon the listing half-read.
-                auth_attempts = 0;
-
-                let (tags, raw_last_tag, raw_count) = self.parse_v2_response(&fetched.body)?;
-                (tags, raw_last_tag, raw_count, link_next)
-            } else {
-                return Err(anyhow!(
-                    "Registry request failed with status {}: {}",
-                    fetched.status,
-                    fetched.body
-                ));
-            };
 
             tags_scanned += raw_count;
             // A listing may end exactly at the budget. Read any continuation
@@ -414,7 +490,14 @@ impl Client {
             // another cursor. Legacy registries without Link headers need a
             // last-tag cursor only when the requested page was full.
             if let Some(next) = link_next {
-                next_url = Some(reqwest::Url::parse(&url)?.join(&next)?.to_string());
+                let next = reqwest::Url::parse(&url)?.join(&next)?;
+                ensure!(
+                    next.origin() == base_url.origin()
+                        && next.username().is_empty()
+                        && next.password().is_none(),
+                    "Registry pagination changed origin or supplied credentials for {image_ref}"
+                );
+                next_url = Some(next.to_string());
                 uses_link_pagination = true;
             } else if uses_link_pagination || raw_count < OCI_PAGE_SIZE {
                 break;
@@ -449,6 +532,7 @@ impl Client {
         let scope = extract_auth_param(auth_str, "scope")?;
 
         let mut auth_url = reqwest::Url::parse(&realm)?;
+        validate_auth_realm(registry_config, &auth_url)?;
         auth_url
             .query_pairs_mut()
             .extend_pairs([("service", &service), ("scope", &scope)]);
@@ -475,19 +559,15 @@ impl Client {
 
         match self.request_registry_v2_token(auth_url, credentials).await {
             Ok(token) => Ok(token),
-            Err(e) => {
-                warn!(
-                    "Credentialed auth for {} failed ({:#}); using anonymous tokens for it \
-                     from now on. Private repositories there will be unreadable until the \
-                     registry's `auth_token` (and, for Docker Hub, `username`) is corrected",
-                    registry, e
-                );
+            Err(e) if e.downcast_ref::<CredentialsRejected>().is_some() => {
+                warn!("Credentials rejected by {registry}, temporarily using anonymous tokens");
                 self.credentials_rejected
                     .lock()
-                    .expect("credentials_rejected mutex poisoned")
-                    .insert(registry.to_string());
+                    .unwrap()
+                    .insert(registry.to_string(), Instant::now() + CREDENTIAL_RECHECK);
                 self.request_registry_v2_token(auth_url, None).await
             }
+            Err(e) => Err(e),
         }
     }
 
@@ -495,7 +575,8 @@ impl Client {
         self.credentials_rejected
             .lock()
             .expect("credentials_rejected mutex poisoned")
-            .contains(registry)
+            .get(registry)
+            .is_some_and(|until| *until > Instant::now())
     }
 
     /// Requests a bearer token from a token endpoint, anonymously when
@@ -505,16 +586,6 @@ impl Client {
         auth_url: &str,
         credentials: Option<(String, String)>,
     ) -> Result<String> {
-        debug!(
-            "Getting {} registry token from: {}",
-            if credentials.is_some() {
-                "authenticated"
-            } else {
-                "anonymous"
-            },
-            auth_url
-        );
-
         let mut request = self.http_client.get(auth_url);
         if let Some((username, token)) = &credentials {
             request = request.basic_auth(username, Some(token));
@@ -523,22 +594,26 @@ impl Client {
             .fetch_with_retry(request, "Registry auth token request")
             .await?;
 
+        if credentials.is_some() && token_response.status == StatusCode::UNAUTHORIZED {
+            return Err(CredentialsRejected.into());
+        }
         if !token_response.status.is_success() {
-            return Err(anyhow!(
-                "Failed to get token: {} - {}",
-                token_response.status,
-                token_response.body
-            ));
+            return Err(anyhow!("Failed to get token: {}", token_response.status));
         }
 
         let token_json: serde_json::Value = serde_json::from_str(&token_response.body)
             .map_err(|e| anyhow!("Failed to parse auth token response: {}", e))?;
 
-        if let Some(registry_token) = token_json.get("token").and_then(|t| t.as_str()) {
+        if let Some(registry_token) = ["token", "access_token"].iter().find_map(|k| {
+            token_json
+                .get(k)
+                .and_then(|t| t.as_str())
+                .filter(|s| !s.is_empty())
+        }) {
             return Ok(registry_token.to_string());
         }
 
-        Err(anyhow!("Auth response missing 'token' field"))
+        Err(anyhow!("Auth response missing token or access_token"))
     }
 
     fn parse_link_header(&self, link_header: &str) -> Option<String> {
@@ -561,6 +636,42 @@ impl Client {
     }
 }
 
+#[derive(Debug)]
+struct CredentialsRejected;
+impl std::fmt::Display for CredentialsRejected {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Registry credentials rejected")
+    }
+}
+impl std::error::Error for CredentialsRejected {}
+
+fn validate_auth_realm(config: &RegistryConfig, realm: &reqwest::Url) -> Result<()> {
+    ensure!(
+        realm.scheme() == "https" && realm.username().is_empty() && realm.password().is_none(),
+        "Registry token realm requires HTTPS without embedded credentials"
+    );
+    let registry = reqwest::Url::parse(&config.url)?
+        .origin()
+        .ascii_serialization();
+    let origin = realm.origin().ascii_serialization();
+    let builtin = matches!(
+        (registry.as_str(), origin.as_str()),
+        ("https://registry-1.docker.io", "https://auth.docker.io")
+            | ("https://registry.gitlab.com", "https://gitlab.com")
+            | ("https://lscr.io", "https://ghcr.io")
+    );
+    ensure!(
+        origin == registry
+            || builtin
+            || config
+                .trusted_auth_origins
+                .iter()
+                .any(|s| s.trim_end_matches('/') == origin),
+        "Untrusted registry authentication origin {origin}"
+    );
+    Ok(())
+}
+
 /// LinuxServer's gateway and GHCR serve the same image backend. Keep their
 /// request budget together even when compose files use both image prefixes.
 fn registry_backend(request_url: &str) -> Result<String> {
@@ -578,16 +689,9 @@ fn registry_backend(request_url: &str) -> Result<String> {
 static AUTH_PARAM_REGEX: LazyLock<regex::Regex> =
     LazyLock::new(|| regex::Regex::new(r#"(\w+)="([^"]+)""#).unwrap());
 
-/// Returns true for transient transport-level failures worth retrying:
-/// connection-establishment failures (`tcp connect error: deadline has elapsed`),
-/// read/overall timeouts, request-send failures such as hyper's `IncompleteMessage`
-/// (`connection closed before message completed`), and body-read failures from a
-/// connection dropped mid-stream. Because `fetch_with_retry` reads the body inside
-/// the retry scope, `is_body` is meaningful here. Non-transient kinds (`is_decode`,
-/// redirect, builder, and HTTP status errors, which arrive as a successful
-/// `Response` rather than an `Err`) are not retried.
+// reqwest can report a truncated body as a decoding error even for plain JSON.
 fn is_transient_transport_error(err: &reqwest::Error) -> bool {
-    err.is_connect() || err.is_timeout() || err.is_request() || err.is_body()
+    err.is_connect() || err.is_timeout() || err.is_request() || err.is_body() || err.is_decode()
 }
 
 fn extract_auth_param(auth_str: &str, param: &str) -> Result<String> {
@@ -597,9 +701,7 @@ fn extract_auth_param(auth_str: &str, param: &str) -> Result<String> {
         }
     }
     Err(anyhow!(
-        "Missing '{}' in auth challenge: {}",
-        param,
-        auth_str
+        "Missing '{param}' in registry authentication challenge"
     ))
 }
 
@@ -609,14 +711,14 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
-    fn response(status: &str, headers: &str, body: &str) -> String {
+    pub(super) fn response(status: &str, headers: &str, body: &str) -> String {
         format!(
             "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n{headers}\r\n{body}",
             body.len()
         )
     }
 
-    async fn mock_registry(
+    pub(super) async fn mock_registry(
         responses: Vec<String>,
     ) -> (String, tokio::task::JoinHandle<Vec<String>>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -640,7 +742,7 @@ mod tests {
         (url, server)
     }
 
-    fn client_for_mock(url: &str, interval_ms: u64) -> Client {
+    pub(super) fn client_for_mock(url: &str, interval_ms: u64) -> Client {
         let mut config = Config {
             registry_request_interval_ms: interval_ms,
             ..Config::default()
@@ -648,6 +750,7 @@ mod tests {
         config.registries.insert(
             "test.registry".to_string(),
             RegistryConfig {
+                trusted_auth_origins: vec![],
                 url: url.to_string(),
                 auth_token: None,
                 username: None,
@@ -694,9 +797,9 @@ mod tests {
             response(
                 "200 OK",
                 "Link: </v2/org/app/tags/list?n=1000&last=1.0.0>; rel=\"next\"\r\n",
-                r#"{"tags":["1.0.0"]}"#,
+                r#"{"name":"org/app","tags":["1.0.0"]}"#,
             ),
-            response("200 OK", "", r#"{"tags":["1.0.1"]}"#),
+            response("200 OK", "", r#"{"name":"org/app","tags":["1.0.1"]}"#),
         ])
         .await;
         let client = client_for_mock(&url, 100);
@@ -721,7 +824,7 @@ mod tests {
         let (url, server) = mock_registry(vec![response(
             "200 OK",
             "",
-            r#"{"tags":["1.0.0","1.0.1"]}"#,
+            r#"{"name":"org/app","tags":["1.0.0","1.0.1"]}"#,
         )])
         .await;
         let client = client_for_mock(&url, 0);
@@ -734,12 +837,12 @@ mod tests {
     #[tokio::test]
     async fn test_opaque_link_cursor_stops_when_link_is_absent() {
         let full_page: Vec<_> = (0..OCI_PAGE_SIZE).map(|i| format!("2.0.{i}")).collect();
-        let body = serde_json::json!({"tags": full_page}).to_string();
+        let body = serde_json::json!({"name":"org/app","tags": full_page}).to_string();
         let (url, server) = mock_registry(vec![
             response(
                 "200 OK",
                 "Link: </v2/org/app/tags/list?n=1000&last=opaque%2Bcursor%3D>; rel=\"next\"\r\n",
-                r#"{"tags":["1.0.0"]}"#,
+                r#"{"name":"org/app","tags":["1.0.0"]}"#,
             ),
             response("200 OK", "", &body),
         ])
@@ -759,10 +862,10 @@ mod tests {
     async fn test_full_legacy_page_uses_last_raw_tag_as_cursor() {
         let mut full_page: Vec<_> = (0..OCI_PAGE_SIZE - 1).map(|i| format!("1.0.{i}")).collect();
         full_page.push("nightly".to_string());
-        let body = serde_json::json!({"tags": full_page}).to_string();
+        let body = serde_json::json!({"name":"org/app","tags": full_page}).to_string();
         let (url, server) = mock_registry(vec![
             response("200 OK", "", &body),
-            response("200 OK", "", r#"{"tags":["2.0.0"]}"#),
+            response("200 OK", "", r#"{"name":"org/app","tags":["2.0.0"]}"#),
         ])
         .await;
         let client = client_for_mock(&url, 0);
@@ -799,7 +902,7 @@ mod tests {
                     response(
                         "200 OK",
                         &link,
-                        &serde_json::json!({"tags": tags}).to_string(),
+                        &serde_json::json!({"name":"org/app","tags": tags}).to_string(),
                     )
                 })
                 .collect();
@@ -830,12 +933,12 @@ mod tests {
             response(
                 "200 OK",
                 "Link: <?n=1000&last=1>; rel=next\r\n",
-                r#"{"tags":["1.0.0"]}"#,
+                r#"{"name":"org/app","tags":["1.0.0"]}"#,
             ),
             response(
                 "200 OK",
                 "Link: <?n=1000>; rel=next\r\n",
-                r#"{"tags":["2.0.0"]}"#,
+                r#"{"name":"org/app","tags":["2.0.0"]}"#,
             ),
         ])
         .await;
@@ -860,7 +963,7 @@ mod tests {
             "Retry-After: 1\r\n",
             "{}",
         ));
-        responses.push(response("200 OK", "", r#"{"tags":[]}"#));
+        responses.push(response("200 OK", "", r#"{"name":"org/other","tags":[]}"#));
         let (url, server) = mock_registry(responses).await;
         let client = client_for_mock(&url, 0);
         let image = ImageRef::parse("test.registry/org/app:1.0.0").unwrap();
@@ -880,7 +983,7 @@ mod tests {
     async fn test_rate_limit_without_retry_after_waits_before_retrying() {
         let (url, server) = mock_registry(vec![
             response("429 Too Many Requests", "", "{}"),
-            response("200 OK", "", r#"{"tags":[]}"#),
+            response("200 OK", "", r#"{"name":"org/app","tags":[]}"#),
         ])
         .await;
         let client = client_for_mock(&url, 0);
@@ -968,9 +1071,6 @@ mod tests {
 
     #[test]
     fn test_repository_path_building() {
-        let config = Config::default();
-        let client = Client::new(config);
-
         // Official Docker Hub image (no namespace)
         let image_ref = ImageRef {
             registry: "docker.io".to_string(),
@@ -978,7 +1078,7 @@ mod tests {
             name: "nginx".to_string(),
             tag: "latest".to_string(),
         };
-        assert_eq!(client.build_repository_path(&image_ref), "library/nginx");
+        assert_eq!(image_ref.repository(), "library/nginx");
 
         // Docker Hub with namespace
         let image_ref = ImageRef {
@@ -987,7 +1087,7 @@ mod tests {
             name: "nginx".to_string(),
             tag: "latest".to_string(),
         };
-        assert_eq!(client.build_repository_path(&image_ref), "bitnami/nginx");
+        assert_eq!(image_ref.repository(), "bitnami/nginx");
 
         // Custom registry
         let image_ref = ImageRef {
@@ -996,7 +1096,7 @@ mod tests {
             name: "app".to_string(),
             tag: "v1.0.0".to_string(),
         };
-        assert_eq!(client.build_repository_path(&image_ref), "user/app");
+        assert_eq!(image_ref.repository(), "user/app");
     }
 
     #[tokio::test]
@@ -1031,7 +1131,9 @@ mod tests {
         // and the raw count must include every tag for the scan budget.
         let body =
             r#"{"name":"linuxserver/radarr","tags":["6.1.0","6.1.1","latest","amd64-nightly"]}"#;
-        let (versions, raw_last_tag, raw_count) = client.parse_v2_response(body).unwrap();
+        let (versions, raw_last_tag, raw_count) = client
+            .parse_v2_response(body, "linuxserver/radarr")
+            .unwrap();
 
         assert_eq!(raw_count, 4);
         assert_eq!(raw_last_tag.as_deref(), Some("amd64-nightly"));
@@ -1044,7 +1146,7 @@ mod tests {
         let client = Client::new(Config::default());
 
         for body in [r#"{"name":"x","tags":[]}"#, r#"{"name":"x","tags":null}"#] {
-            let (versions, raw_last_tag, raw_count) = client.parse_v2_response(body).unwrap();
+            let (versions, raw_last_tag, raw_count) = client.parse_v2_response(body, "x").unwrap();
             assert!(versions.is_empty());
             assert_eq!(raw_last_tag, None);
             assert_eq!(raw_count, 0, "body {body} should yield zero raw tags");
@@ -1086,5 +1188,95 @@ mod tests {
         let link_header = "not-a-valid-link-header";
         let next_url = client.parse_link_header(link_header);
         assert_eq!(next_url, None);
+    }
+}
+
+#[cfg(test)]
+mod regression_tests {
+    use super::tests::{client_for_mock, mock_registry, response};
+    use super::*;
+
+    #[test]
+    fn token_realms_require_a_trusted_https_origin() {
+        let mut config = Config::default().registries.remove("docker.io").unwrap();
+        let valid = |config: &RegistryConfig, s| {
+            validate_auth_realm(config, &reqwest::Url::parse(s).unwrap()).is_ok()
+        };
+        assert!(valid(&config, "https://auth.docker.io/token"));
+        assert!(!valid(&config, "http://auth.docker.io/token"));
+        assert!(!valid(&config, "https://auth.docker.io:8443/token"));
+        config.url = "https://mirror.example".into();
+        assert!(!valid(&config, "https://auth.docker.io/token"));
+        config
+            .trusted_auth_origins
+            .push("https://issuer.example".into());
+        assert!(valid(&config, "https://issuer.example/token"));
+    }
+
+    #[tokio::test]
+    async fn validates_pages_before_following_continuations() {
+        let (url, server) = mock_registry(vec![response(
+            "200 OK",
+            "Link: <https://other.invalid/page>; rel=next\r\n",
+            r#"{"name":"org/app","tags":["1.0"]}"#,
+        )])
+        .await;
+        let client = client_for_mock(&url, 0);
+        let image = ImageRef::parse("test.registry/org/app:1.0").unwrap();
+        assert!(client
+            .get_available_versions(&image)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("origin"));
+        assert_eq!(server.await.unwrap().len(), 1);
+        for body in [
+            r#"{"unexpected":true}"#,
+            r#"{"name":"org/app"}"#,
+            r#"{"name":"org/app","tags":[1]}"#,
+            r#"{"name":"other","tags":[]}"#,
+        ] {
+            assert!(client.parse_v2_response(body, "org/app").is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn retries_incomplete_bodies_and_bounds_rate_limit_delays() {
+        let (url, server) = mock_registry(vec![
+            "HTTP/1.1 200 OK\r\nContent-Length: 50\r\nConnection: close\r\n\r\n{".into(),
+            response("200 OK", "", r#"{"name":"org/app","tags":["2.0"]}"#),
+            response(
+                "429 Too Many Requests",
+                "Retry-After: 18446744073709551615\r\n",
+                "",
+            ),
+        ])
+        .await;
+        let client = client_for_mock(&url, 0);
+        let image = ImageRef::parse("test.registry/org/app:1.0").unwrap();
+        assert_eq!(
+            client.get_available_versions(&image).await.unwrap()[0].original,
+            "2.0"
+        );
+        assert!(client
+            .get_available_versions(&image)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("maximum cooldown"));
+        assert_eq!(server.await.unwrap().len(), 3);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn rejected_credentials_expire() {
+        let client = Client::new(Config::default());
+        client
+            .credentials_rejected
+            .lock()
+            .unwrap()
+            .insert("test".into(), Instant::now() + CREDENTIAL_RECHECK);
+        assert!(client.has_rejected_credentials("test"));
+        tokio::time::advance(CREDENTIAL_RECHECK).await;
+        assert!(!client.has_rejected_credentials("test"));
     }
 }

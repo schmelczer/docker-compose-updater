@@ -2,7 +2,8 @@ use std::path::PathBuf;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
-use tracing::{info, Level};
+use tracing::info;
+use tracing_subscriber::filter::{EnvFilter, LevelFilter};
 
 use docker_compose_updater::{config::Config, health::Health, scheduler::Scheduler};
 
@@ -34,13 +35,20 @@ async fn main() -> Result<()> {
     let cli = Cli::parse();
 
     let log_level = match cli.verbose {
-        0 => Level::INFO,
-        1 => Level::DEBUG,
-        _ => Level::TRACE,
+        0 => LevelFilter::INFO,
+        1 => LevelFilter::DEBUG,
+        _ => LevelFilter::TRACE,
     };
 
+    let filter = if cli.verbose == 0 {
+        EnvFilter::builder()
+            .with_default_directive(log_level.into())
+            .from_env()?
+    } else {
+        EnvFilter::new(log_level.to_string())
+    };
     tracing_subscriber::fmt()
-        .with_max_level(log_level)
+        .with_env_filter(filter)
         .with_timer(tracing_subscriber::fmt::time::SystemTime)
         .with_target(false)
         .init();
@@ -55,7 +63,12 @@ async fn main() -> Result<()> {
         Commands::Start => {
             let health = Health::default();
             let scheduler = Scheduler::new(config, Some(health.clone()))?;
-            tokio::try_join!(health.start(), scheduler.start())?;
+            // Keep the health listener responsive while the updater parses or syncs files.
+            let server = tokio::spawn(health.start());
+            tokio::select! {
+                result = server => result??,
+                result = scheduler.start() => result?,
+            }
         }
         Commands::Update => {
             let scheduler = Scheduler::new(config, None)?;

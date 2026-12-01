@@ -186,7 +186,8 @@ async fn scans_nested_files_and_continues_after_path_and_yaml_errors() {
         ..create_test_config()
     };
     let report = ComposeUpdater::new(config).update_all_compose_files().await;
-    assert_eq!(report.files_found, 2);
+    assert_eq!(report.yaml_scanned, 2);
+    assert_eq!(report.files_found, 1);
     assert_eq!(report.errors.len(), 2);
     assert!(report.updated_files.is_empty());
     assert_eq!(std::fs::read_to_string(valid).unwrap(), content);
@@ -311,6 +312,7 @@ fn create_test_config() -> Config {
     registries.insert(
         "docker.io".to_string(),
         RegistryConfig {
+            trusted_auth_origins: vec![],
             url: "https://registry-1.docker.io".to_string(),
             auth_token: None,
             username: None,
@@ -326,4 +328,45 @@ fn create_test_config() -> Config {
         dry_run: true,
         ..Config::default()
     }
+}
+
+#[tokio::test]
+async fn expired_schedule_stops_before_the_first_cycle() {
+    let config = Config {
+        schedule: "0 0 0 1 1 * 2000".into(),
+        ..Config::default()
+    };
+    let scheduler = Scheduler::new(config, None).unwrap();
+    let err = tokio::time::timeout(std::time::Duration::from_secs(1), scheduler.start())
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert!(err.to_string().contains("no future occurrences"));
+}
+
+#[test]
+fn cli_respects_log_filter_and_reports_unrecognized_yaml_roots() {
+    let root = TempDir::new().unwrap();
+    let file = root.path().join("stack.yaml");
+    std::fs::write(&file, "services: {web: {image: 'app:latest'}}").unwrap();
+    let config = root.path().join("config");
+    std::fs::write(
+        &config,
+        format!("compose_paths: ['{}']", root.path().display()),
+    )
+    .unwrap();
+    let run = || {
+        std::process::Command::new(env!("CARGO_BIN_EXE_docker-compose-updater"))
+            .args(["--config", config.to_str().unwrap(), "update"])
+            .env("RUST_LOG", "error")
+            .output()
+            .unwrap()
+    };
+    let output = run();
+    assert!(output.status.success());
+    assert!(output.stdout.is_empty());
+    std::fs::write(file, "settings: {}").unwrap();
+    let output = run();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("No compose files found"));
 }
