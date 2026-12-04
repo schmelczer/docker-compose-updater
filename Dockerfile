@@ -1,4 +1,4 @@
-FROM public.ecr.aws/docker/library/rust:1.99.0-alpine3.24 AS builder
+FROM public.ecr.aws/docker/library/rust:1.100.1-alpine3.24 AS builder
 
 RUN apk add --no-cache musl-dev openssl-dev openssl-libs-static
 
@@ -9,7 +9,7 @@ COPY src ./src
 
 RUN cargo build --locked --release
 
-FROM public.ecr.aws/docker/library/alpine:3.24.4
+FROM public.ecr.aws/docker/library/alpine:3.25.0
 
 RUN apk add --no-cache ca-certificates tzdata curl
 
